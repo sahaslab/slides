@@ -13,6 +13,14 @@ NULL_CHARACTER_STYLE = "character-style-null"
 EFFECTS = {"appear": "apple:dissolve"}
 BUILD_DURATION = 0.4
 BUILD_TYPE = 8
+# CSS vertical-align to the frame alignment of a text box's shape style.
+VERTICAL = {"top": "kFrameAlignTop", "middle": "kFrameAlignMiddle", "bottom": "kFrameAlignBottom"}
+# Where in DeckWerk's box a growing Keynote text box is anchored: Keynote
+# keeps such a box's stored y at its top, middle or bottom, by alignment.
+ANCHOR = {"top": 0.0, "middle": 0.5, "bottom": 1.0}
+# Geometry flags with the height valid as well as the width: the box keeps
+# the height it is given.
+FIXED_SIZE = 3
 CHUNK_TYPE = 153
 
 
@@ -96,12 +104,19 @@ class Finisher:
         ]
         for box, text in zip(boxes, want["texts"]):
             storage = by_id[box["objects"][0]["ownedStorage"]["identifier"]]
-            used += self._paragraphs(storage, _paragraph_properties(text))
+            lines = text.get("lineSpacings") or [None] * len(text.get("aligns") or [])
+            aligns = text.get("aligns") or [None] * len(lines)
+            if any(lines) or any(aligns):
+                used += self._paragraph_lines(storage, _paragraph_properties(text), _character_defaults(text), lines, aligns)
+            else:
+                used += self._paragraphs(storage, _paragraph_properties(text), _character_defaults(text))
             used += self._runs(storage, text["runs"])
+            used += self._frame(box, text)
         external = entry.setdefault("externalReferences", [])
         known = set(e.get("objectIdentifier") for e in external)
         external.extend({"componentIdentifier": self.stylesheet_id, "objectIdentifier": i} for i in dict.fromkeys(used) if i not in known)
         clicks = self._builds(data, archive, entry, want)
+        _stack(body, want)
         math.dump(data, path)
         return clicks
 
@@ -134,17 +149,28 @@ class Finisher:
         info = archive["header"]["messageInfos"][0].setdefault("objectReferences", [])
         uuids = entry.setdefault("objectUuidMapEntries", [])
         for step in want["builds"]:
+            # Keynote makes a movie's own start build; only appearing and
+            # disappearing become builds here.
+            if step["effect"] not in ("appear", "disappear"):
+                continue
             targets = [d for d in drawables if source[d].get("id") == step["target"]]
             for index, drawable in enumerate(targets):
                 trigger = step["trigger"] if index == 0 else "withPrev"
-                build, chunk = self._build_pair(drawable, step, trigger, kind(by_id[drawable]) == "TSWP.ShapeInfoArchive")
-                data["chunks"][0]["archives"].extend([build, chunk])
+                # A table's archive lives outside the slide's file.
+                text = drawable in by_id and kind(by_id[drawable]) == "TSWP.ShapeInfoArchive"
+                # DeckWerk reveals a paragraph build one paragraph per click,
+                # or as a cascade when the step follows another.
+                parts = _paragraph_count(source[drawable].get("text", "")) if text and step.get("by") == "paragraph" else 1
+                build, chunks = self._build_pair(drawable, step, trigger, text, parts)
+                data["chunks"][0]["archives"].extend([build] + chunks)
                 body["builds"].append({"identifier": build["header"]["identifier"]})
-                body["buildChunks"].append({"identifier": chunk["header"]["identifier"]})
-                info.extend([build["header"]["identifier"], chunk["header"]["identifier"]])
+                info.append(build["header"]["identifier"])
+                for chunk in chunks:
+                    body["buildChunks"].append({"identifier": chunk["header"]["identifier"]})
+                    info.append(chunk["header"]["identifier"])
+                    by_id[chunk["header"]["identifier"]] = chunk
                 # A chunk finds its build by the build's UUID; chunks have none.
-                uuids.append({"identifier": build["header"]["identifier"], "uuid": chunk["objects"][0]["buildId"]})
-                by_id[chunk["header"]["identifier"]] = chunk
+                uuids.append({"identifier": build["header"]["identifier"], "uuid": chunks[0]["objects"][0]["buildId"]})
         return sum(not by_id[ref["identifier"]]["objects"][0]["automatic"] for ref in body["buildChunks"])
 
     def _build_pair(
@@ -152,24 +178,25 @@ class Finisher:
         drawable: str,
         step: dict,
         trigger: str,
-        text: bool
-    ) -> tuple[dict, dict]:
-        build_id, chunk_id = str(self.next_id), str(self.next_id + 1)
-        self.next_id += 2
+        text: bool,
+        parts: int = 1
+    ) -> tuple[dict, list[dict]]:
+        build_id = str(self.next_id)
+        self.next_id += 1
         identity = _uuid()
         build = {
             "header": {"_pbtype": "TSP.ArchiveInfo", "identifier": build_id, "messageInfos": [{"type": BUILD_TYPE, "version": [1, 0, 5]}]},
             "objects": [{
                 "_pbtype": "KN.BuildArchive",
                 "drawable": {"identifier": drawable},
-                "delivery": "All at Once",
+                "delivery": "By Paragraph" if parts > 1 else "All at Once",
                 "duration": 0.0,
-                "chunkIdSeed": 1,
+                "chunkIdSeed": parts,
                 "attributes": {
                     "eventTrigger": 1,
                     "ChartRotation3D": 60.0,
                     "animationAttributes": {
-                        "animationType": "In",
+                        "animationType": "Out" if step["effect"] == "disappear" else "In",
                         "effect": EFFECTS.get(step["effect"], EFFECTS["appear"]),
                         "duration": BUILD_DURATION,
                         "delay": 0.0,
@@ -179,41 +206,120 @@ class Finisher:
                 },
             }],
         }
-        chunk = {
-            "header": {"_pbtype": "TSP.ArchiveInfo", "identifier": chunk_id, "messageInfos": [{"type": CHUNK_TYPE, "version": [1, 0, 5]}]},
-            "objects": [{
-                "_pbtype": "KN.BuildChunkArchive",
-                "build": {"identifier": build_id},
-                "automatic": trigger != "click",
-                # On click and after the previous build both follow it;
-                # starting with the previous one does not.
-                "referent": trigger != "withPrev",
-                "delay": float(step.get("delay") or 0.0),
-                "duration": BUILD_DURATION,
-                "buildChunkIdentifier": {"buildChunkId": 1, "buildId": identity},
-                "buildId": identity,
-            }],
-        }
+        chunks = []
+        for part in range(parts):
+            # Later paragraphs come on their own click, or follow the one
+            # before when the step itself follows.
+            when = trigger if part == 0 else ("click" if trigger == "click" else "afterPrev")
+            chunk_id = str(self.next_id)
+            self.next_id += 1
+            chunks.append({
+                "header": {"_pbtype": "TSP.ArchiveInfo", "identifier": chunk_id, "messageInfos": [{"type": CHUNK_TYPE, "version": [1, 0, 5]}]},
+                "objects": [{
+                    "_pbtype": "KN.BuildChunkArchive",
+                    "build": {"identifier": build_id},
+                    "automatic": when != "click",
+                    # On click and after the previous build both follow it;
+                    # starting with the previous one does not.
+                    "referent": when != "withPrev",
+                    "delay": float(step.get("delay") or 0.0) if part == 0 else 0.0,
+                    "duration": BUILD_DURATION,
+                    "buildChunkIdentifier": {"buildChunkId": part + 1, "buildId": identity},
+                    "buildId": identity,
+                }],
+            })
         if text:
             build["objects"][0]["attributes"].update({"customDeliveryOption": "kDeliveryOptionForward", "customTextDelivery": "kTextDeliveryByObject"})
-        return build, chunk
+        return build, chunks
 
     def _paragraphs(
         self,
         storage: dict,
-        props: dict
+        props: dict,
+        characters: dict
     ) -> list[str]:
         made = []
-        signature = tuple(sorted((k, str(v)) for k, v in props.items()))
+        signature = tuple(sorted((k, str(v)) for k, v in list(props.items()) + list(characters.items())))
+        changes = {"paraProperties": props, "charProperties": characters} if characters else {"paraProperties": props}
         for entry in storage["objects"][0]["tableParaStyle"]["entries"]:
             parent = entry.get("object", {}).get("identifier")
             if parent is None:
                 continue
-            child = self._child(parent, {"paraProperties": props}, ("paragraph", parent, signature))
+            child = self._child(parent, changes, ("paragraph", parent, signature))
             entry["object"] = {"identifier": child}
             _swap(storage, parent, child)
             made.append(child)
         return made
+
+    def _paragraph_lines(
+        self,
+        storage: dict,
+        props: dict,
+        characters: dict,
+        spacings: list[float | None],
+        aligns: list[str | None]
+    ) -> list[str]:
+        # Paragraphs that set their own line height or alignment get a style
+        # of their own.
+        body = storage["objects"][0]
+        parent = body["tableParaStyle"]["entries"][0]["object"]["identifier"]
+        text = "".join(body.get("text") or [])
+        made = []
+        rebuilt = []
+        start = 0
+        for line, spacing, align in zip(text.split("\n"), spacings, aligns):
+            own = dict(props, lineSpacing={"amount": float(spacing)}) if spacing else dict(props)
+            if align in ALIGNMENT:
+                own["alignment"] = ALIGNMENT[align]
+            signature = tuple(sorted((k, str(v)) for k, v in list(own.items()) + list(characters.items())))
+            changes = {"paraProperties": own, "charProperties": characters} if characters else {"paraProperties": own}
+            child = self._child(parent, changes, ("paragraph", parent, signature))
+            rebuilt.append({"characterIndex": math.utf16_len(text[:start]), "object": {"identifier": child}})
+            made.append(child)
+            start += len(line) + 1
+        body["tableParaStyle"]["entries"] = rebuilt
+        for child in dict.fromkeys(made):
+            _swap(storage, parent, child)
+        return made
+
+    def _frame(
+        self,
+        box: dict,
+        text: dict
+    ) -> list[str]:
+        # Keynote grows a text box to fit its text, about the edge or middle
+        # its alignment names. Anchor it where DeckWerk anchors the text in
+        # its box, so text Keynote sets taller or shorter, equations
+        # included, stays where DeckWerk draws it and is never clipped.
+        shape = box["objects"][0]["super"]
+        geometry = shape["super"]["geometry"]
+        valign = text.get("valign") if text.get("valign") in ANCHOR else "top"
+        if text.get("columns"):
+            # Columns flow only inside a box of fixed height.
+            geometry["size"]["height"] = float(text["h"])
+            geometry["flags"] = FIXED_SIZE
+            if not geometry.get("angle"):
+                geometry["position"]["y"] = float(text["y"])
+        elif not geometry.get("angle"):
+            geometry["position"]["y"] = float(text["y"]) + ANCHOR[valign] * float(text["h"])
+        top, right, bottom, left = text.get("padding") or [0.0, 0.0, 0.0, 0.0]
+        props = {
+            "verticalAlignment": VERTICAL[valign],
+            "padding": {"top": float(top), "right": float(right), "bottom": float(bottom), "left": float(left)},
+            # Keynote sets text a little larger than the browser, so shrinking
+            # to DeckWerk's box would shrink text DeckWerk leaves alone.
+            "shrinkToFit": False,
+        }
+        if text.get("columns"):
+            # Keynote keeps the gap between columns as a share of the width.
+            count, gap = text["columns"]
+            props["columns"] = {"equalColumns": {"count": int(count), "gap": float(gap) / float(text["w"])}}
+        parent = shape["style"]["identifier"]
+        key = ("frame", parent, tuple(sorted((k, str(v)) for k, v in props.items())))
+        child = self._child(parent, {"shapeProperties": props}, key)
+        shape["style"] = {"identifier": child}
+        _swap(box, parent, child)
+        return [child]
 
     def _runs(
         self,
@@ -240,7 +346,10 @@ class Finisher:
             if entries and entries[-1]["characterIndex"] == start and "object" not in entries[-1]:
                 entries.pop()
             entries.append({"characterIndex": start, "object": {"identifier": child}})
-            entries.append({"characterIndex": end})
+            # Keynote drops a box's whole run table if an entry sits at the
+            # very end of its text.
+            if end < math.utf16_len(text):
+                entries.append({"characterIndex": end})
         if entries and entries[0]["characterIndex"] > 0:
             entries.insert(0, {"characterIndex": 0})
         body["tableCharStyle"] = {"entries": entries}
@@ -278,6 +387,9 @@ class Finisher:
         base["isVariation"] = True
         for group, values in changes.items():
             child["objects"][0].setdefault(group, {}).update(values)
+        # Keynote reads only as many overrides as a style says it has.
+        body = child["objects"][0]
+        body["overrideCount"] = sum(_overrides(value) for group, value in body.items() if group.endswith("Properties") and isinstance(value, dict))
         refs = child["header"]["messageInfos"][0].setdefault("objectReferences", [])
         if parent not in refs:
             refs.append(parent)
@@ -301,20 +413,80 @@ def _paragraph_properties(text: dict) -> dict:
     props = {"alignment": ALIGNMENT.get(text.get("align", "left"), ALIGNMENT["left"])}
     if text.get("lineSpacing"):
         props["lineSpacing"] = {"amount": float(text["lineSpacing"])}
-    if text.get("spaceAfter"):
-        props["spaceAfter"] = float(text["spaceAfter"])
+    # DeckWerk puts no space between paragraphs unless the box asks for it;
+    # Keynote's default paragraph style does.
+    props["spaceBefore"] = 0.0
+    props["spaceAfter"] = float(text.get("spaceAfter") or 0.0)
     return props
 
 
 def _character_properties(style: dict) -> dict:
     props = {}
     if "color" in style:
+        # Keynote keeps text colour twice and draws the fill.
         props["fontColor"] = _colour(style["color"])
+        props["tsdFill"] = {"color": _colour(style["color"])}
     if "font" in style:
         props["fontName"] = style["font"]
     if "size" in style:
         props["fontSize"] = float(style["size"])
+    if "bold" in style:
+        props["bold"] = bool(style["bold"])
+    if "italic" in style:
+        props["italic"] = bool(style["italic"])
+    if style.get("tracking"):
+        props["tracking"] = float(style["tracking"])
+    if "underline" in style:
+        props["underline"] = "kSingleUnderline" if style["underline"] else "kNoUnderline"
     return props
+
+
+def _character_defaults(text: dict) -> dict:
+    # What the whole box needs beyond font, size and colour.
+    props = {}
+    if text.get("tracking"):
+        props["tracking"] = float(text["tracking"])
+    if text.get("underline"):
+        props["underline"] = "kSingleUnderline"
+    if text.get("bold"):
+        props["bold"] = True
+    if text.get("shrunk"):
+        props["fontSize"] = float(text["style"]["size"])
+    if text.get("shadow"):
+        shadow = text["shadow"]
+        props["shadow"] = {
+            "angle": float(shadow["angle"]),
+            "color": _colour(shadow["color"]),
+            "isEnabled": True,
+            "offset": float(shadow["offset"]),
+            "opacity": float(shadow["opacity"]),
+            "radius": int(round(shadow["radius"])),
+            "type": "TSDDropShadow",
+        }
+    return props
+
+
+def _paragraph_count(text: str) -> int:
+    return max(1, sum(1 for line in text.split("\n") if line.strip()))
+
+
+def _overrides(group: dict) -> int:
+    # fontColor and tsdFill are one override.
+    return len(group) - (1 if "fontColor" in group and "tsdFill" in group else 0)
+
+
+def _stack(
+    body: dict,
+    want: dict
+) -> None:
+    # The builder makes images, then text, then tables; restack them in
+    # DeckWerk's order. Equal depths keep the order they were made in.
+    made = want["images"] + want["texts"] + want["tables"]
+    order = body.get("drawablesZOrder", [])
+    if len(order) != len(made):
+        return
+    ranked = sorted(range(len(made)), key=lambda i: (made[i].get("z", 0.0), i))
+    body["drawablesZOrder"] = [order[i] for i in ranked]
 
 
 def _swap(

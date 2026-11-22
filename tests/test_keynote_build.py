@@ -37,7 +37,7 @@ def test_a_table_with_math_becomes_text(tmp_path):
 
 def test_a_rotated_arrow_fits_its_canvas():
     svg, box = build._shape_svg(Shape(kind="arrow", x=10.0, y=20.0, w=300.0, h=6.0, rot=127.0, stroke="#a5d75f", stroke_width=6.0, arrow_end=True))
-    assert "<polygon" in svg and "rotate(127.0)" in svg
+    assert "<path transform" in svg and "rotate(127.0)" in svg
     x, y, w, h = box
     assert w == h and w > 300.0
     assert abs((x + w / 2.0) - 160.0) < 1e-6 and abs((y + h / 2.0) - 23.0) < 1e-6
@@ -82,7 +82,7 @@ def test_each_build_chunk_names_its_builds_uuid(tmp_path):
 def test_keynotes_own_movie_build_stays_and_autoplays(tmp_path):
     # Keynote gives each movie it makes a Start Movie build on click.
     finisher, data, slide, entry = a_slide(tmp_path)
-    own, own_chunk = finisher._build_pair("999", STEP, "click", False)
+    own, (own_chunk,) = finisher._build_pair("999", STEP, "click", False)
     finish.chunk(data).extend([own, own_chunk])
     slide["objects"][0]["builds"] = [{"identifier": own["header"]["identifier"]}]
     slide["objects"][0]["buildChunks"] = [{"identifier": own_chunk["header"]["identifier"]}]

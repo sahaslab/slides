@@ -1,14 +1,18 @@
 import re
 import json
 import pathlib
+from collections.abc import Callable
 from html.parser import HTMLParser
 from slides.model import Build, Run, Shape, ColorUse, Deck, Embed, Image, Slide, Table, TextItem
 
 BREAK_TAGS = {"br", "p", "div", "li", "tr"}
+SOFT_BREAK = "\x00"
+BLOCK_STYLE = re.compile(r"display\s*:\s*(block|flex|grid)")
 RGB = re.compile(r"rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)")
 HEX6 = re.compile(r"#([0-9a-fA-F]{6})\b")
 HEX3 = re.compile(r"#([0-9a-fA-F]{3})\b")
 SLIDE_NUMBER_MARKER = "data-slide-number"
+SLIDE_NUMBER = re.compile(r"(<[^>]*data-slide-number[^>]*>)#")
 TITLE_ROLE_CLASS = "role-title"
 CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_AT_RULE = re.compile(r"@(?:media|supports)\b[^{]*\{")
@@ -19,8 +23,13 @@ KATEX_CLASS = "katex"
 KATEX_DISPLAY_CLASS = "katex-display"
 TEX_ANNOTATION_ENCODING = "application/x-tex"
 FONT_SIZE = re.compile(r"font-size:\s*([\d.]+)px")
-TEXT_PROPERTIES = ("color", "font-family", "font-size", "font-weight", "font-style", "text-align", "line-height")
-EMPHASIS = {"b": {"font-weight": "700"}, "strong": {"font-weight": "700"}, "i": {"font-style": "italic"}, "em": {"font-style": "italic"}}
+TEXT_PROPERTIES = ("color", "font-family", "font-size", "font-weight", "font-style", "text-align", "line-height", "letter-spacing", "text-transform", "text-decoration", "text-shadow")
+# Classes on the nodes around every text element, and on the node inside it
+# that holds the text, as DeckWerk's player draws them.
+ANCESTOR_CLASSES = {"slide", "player-root"}
+INNER_CLASSES = {"text-content", "element-text"}
+UNSUPPORTED_SELECTOR = re.compile(r"[\[#>+~*]|::?(?!is\()")
+EMPHASIS = {"b": {"font-weight": "700"}, "strong": {"font-weight": "700"}, "i": {"font-style": "italic"}, "em": {"font-style": "italic"}, "u": {"text-decoration": "underline"}}
 
 
 def _classes(attrs: list) -> set[str]:
@@ -111,10 +120,25 @@ class _KatexAware:
 class _Stripper(HTMLParser, _KatexAware):
     # Collects the text, and beside each piece the inline style in force
     # there, so a coloured or bold span survives as a Run.
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        classes: "Callable[[set[str]], dict[str, str]] | None" = None
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.styles: list[dict[str, str]] = []
+        # The theme's look for an inner node's classes, such as a span.acc.
+        self._classes = classes
+        # The margins between blocks, as (amount, "px" or "em"), and blocks
+        # of fixed height, as (height, characters).
+        self.margins: list[tuple[float, str]] = []
+        self.blocks: list[tuple[float, int]] = []
+        # Open lists, as [tag, items so far].
+        self._lists: list[list] = []
+        self._tall: tuple[float, int] | None = None
+        # Whether each open tag lays out as a block, such as a
+        # span with display: block.
+        self._blocks: list[bool] = []
         self._open: list[tuple[str, dict[str, str]]] = []
         self._katex_init()
 
@@ -137,6 +161,8 @@ class _Stripper(HTMLParser, _KatexAware):
     ) -> None:
         if self._katex_data(data):
             return
+        if not data.strip() and (not self.parts or self.parts[-1] == SOFT_BREAK):
+            return
         self._add(data)
 
     def handle_starttag(
@@ -146,12 +172,32 @@ class _Stripper(HTMLParser, _KatexAware):
     ) -> None:
         if self._katex_starttag(tag, attrs):
             return
-        if tag in BREAK_TAGS and self.parts:
+        block = tag in BREAK_TAGS or bool(BLOCK_STYLE.search(_attr_value(attrs, "style") or ""))
+        if tag == "br":
             self._add("\n")
+        elif block and self.parts:
+            self._add(SOFT_BREAK)
+        # DeckWerk draws list markers itself; write them into the text.
+        if tag in ("ol", "ul"):
+            self._lists.append([tag, 0])
+        if tag == "li" and self._lists:
+            self._lists[-1][1] += 1
+            kind, count = self._lists[-1]
+            self._add("%d. " % (count,) if kind == "ol" else "\u2022 ")
+        if tag in BREAK_TAGS:
+            gap = re.search(r"margin-(?:bottom|top)\s*:\s*([\d.]+)(px|em)", _attr_value(attrs, "style") or "")
+            if gap:
+                self.margins.append((float(gap.group(1)), gap.group(2)))
+            tall = re.search(r"(?<![-\w])height\s*:\s*([\d.]+)px", _attr_value(attrs, "style") or "")
+            if tall:
+                self._tall = (float(tall.group(1)), len("".join(self.parts)))
         style = dict(EMPHASIS.get(tag, {}))
+        if self._classes is not None and _classes(attrs):
+            style.update(self._classes(_classes(attrs)))
         style.update(_inline_style(_attr_value(attrs, "style") or ""))
         if tag not in ("br", "img", "hr"):
             self._open.append((tag, style))
+            self._blocks.append(block)
 
     def handle_endtag(
         self,
@@ -163,20 +209,36 @@ class _Stripper(HTMLParser, _KatexAware):
             return
         if self._katex_depth:
             return
+        if tag in ("ol", "ul") and self._lists:
+            self._lists.pop()
+        block = tag in BREAK_TAGS
+        if block and self._tall is not None:
+            height, start = self._tall
+            self.blocks.append((height, len("".join(self.parts)) - start))
+            self._tall = None
         for index in range(len(self._open) - 1, -1, -1):
             if self._open[index][0] == tag:
+                block = block or self._blocks[index]
                 del self._open[index:]
+                del self._blocks[index:]
                 break
-        if tag in BREAK_TAGS and self.parts:
-            self._add("\n")
+        if block and tag != "br" and self.parts:
+            self._add(SOFT_BREAK)
 
 
 class _TableParser(HTMLParser, _KatexAware):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.rows: list[list[str]] = []
+        # The same cells with their line breaks kept, and each cell's own
+        # look: colour, background, weight, alignment and size.
+        self.lines: list[list[str]] = []
+        self.looks: list[list[dict[str, str]]] = []
         self._cell: list[str] | None = None
+        self._cell_lines: list[str] = []
+        self._cell_looks: list[dict[str, str]] = []
         self._text: list[str] = []
+        self._look: dict[str, str] = {}
         self._katex_init()
 
     def handle_starttag(
@@ -188,10 +250,26 @@ class _TableParser(HTMLParser, _KatexAware):
             return
         if tag == "tr":
             self._cell = []
+            self._cell_lines = []
+            self._cell_looks = []
         elif tag in ("td", "th"):
             self._text = []
-        elif tag == "br":
-            self._text.append(" ")
+            declared = _attr_value(attrs, "style") or ""
+            self._look = _inline_style(declared)
+            fill = re.search(r"background(?:-color)?\s*:\s*([^;]+)", declared)
+            if fill and _colors_in(fill.group(1)):
+                self._look["background-color"] = _colors_in(fill.group(1))[0]
+            if tag == "th":
+                self._look.setdefault("font-weight", "700")
+        elif tag == "br" or (tag in BREAK_TAGS and self._text):
+            self._text.append("\n")
+        elif tag in ("span", "b", "strong", "em", "i") and self._cell is not None:
+            # Text styled inside the cell takes that style.
+            inner = dict(EMPHASIS.get(tag, {}))
+            inner.update(_inline_style(_attr_value(attrs, "style") or ""))
+            for key in ("color", "font-weight", "font-style", "font-size"):
+                if key in inner:
+                    self._look.setdefault(key, inner[key])
 
     def handle_endtag(
         self,
@@ -205,8 +283,13 @@ class _TableParser(HTMLParser, _KatexAware):
             return
         if tag in ("td", "th") and self._cell is not None:
             self._cell.append(_collapse_ws("".join(self._text)))
+            lines = [_collapse_ws(line) for line in "".join(self._text).split("\n")]
+            self._cell_lines.append("\n".join(line for line in lines if line))
+            self._cell_looks.append(self._look)
         elif tag == "tr" and self._cell is not None:
             self.rows.append(self._cell)
+            self.lines.append(self._cell_lines)
+            self.looks.append(self._cell_looks)
             self._cell = None
 
     def handle_data(
@@ -222,18 +305,33 @@ def strip_html(markup: str) -> str:
     return rich_text(markup)[0]
 
 
-def rich_text(markup: str) -> tuple[str, list[Run]]:
+def rich_text(
+    markup: str,
+    classes: "Callable[[set[str]], dict[str, str]] | None" = None
+) -> tuple[str, list[Run]]:
+    text, runs, _ = _rich(markup, classes)
+    return text, runs
+
+
+def _rich(
+    markup: str,
+    classes: "Callable[[set[str]], dict[str, str]] | None" = None
+) -> tuple[str, list[Run], list[tuple[float, str]]]:
     # The text as strip_html has always produced it, plus the spans whose
     # inline style differs; both come from one per-character pass so the
     # spans' offsets survive the whitespace clean-up.
-    stripper = _Stripper()
+    stripper = _Stripper(classes)
     stripper.feed(markup)
     chars: list[str] = []
     styles: list[dict[str, str]] = []
     for part, style in zip(stripper.parts, stripper.styles):
         for char in part:
-            if char == "\n" and chars and chars[-1] == "\n":
-                continue
+            # A block boundary ends the line unless it already ended; a <br>
+            # always does, so an empty paragraph stays a blank line.
+            if char == SOFT_BREAK:
+                if not chars or chars[-1] == "\n":
+                    continue
+                char = "\n"
             chars.append(char)
             styles.append(style)
     start = 0
@@ -242,7 +340,7 @@ def rich_text(markup: str) -> tuple[str, list[Run]]:
     end = len(chars)
     while end > start and chars[end - 1].isspace():
         end -= 1
-    chars, styles = chars[start:end], styles[start:end]
+    chars, styles = _tidy_math(chars[start:end], styles[start:end])
     runs: list[Run] = []
     for index, style in enumerate(styles):
         if not style:
@@ -251,7 +349,44 @@ def rich_text(markup: str) -> tuple[str, list[Run]]:
             runs[-1].end = index + 1
         else:
             runs.append(Run(start=index, end=index + 1, style=style))
-    return "".join(chars), runs
+    return "".join(chars), runs, stripper.margins + [(height, "tall%d" % (count,)) for height, count in stripper.blocks]
+
+
+def _tidy_math(
+    chars: list[str],
+    styles: list[dict[str, str]]
+) -> tuple[list[str], list[dict[str, str]]]:
+    # DeckWerk renders any $...$ (and $$...$$) pair, spaces inside the
+    # delimiters included, and reads \\$ as a literal dollar. Equation finders
+    # that follow TeX's stricter rule skip "$x = 1 $", so drop the spaces
+    # just inside each pair the way DeckWerk pairs them.
+    text = "".join(chars)
+    marks = [i for i, c in enumerate(text) if c == "$" and (i == 0 or text[i - 1] != "\\")]
+    drop: set[int] = set()
+    index = 0
+    while index < len(marks):
+        at = marks[index]
+        wide = index + 1 < len(marks) and marks[index + 1] == at + 1
+        width = 2 if wide else 1
+        rest = [m for m in marks[index + width:] if not wide or m + 1 in marks]
+        if wide:
+            close = next((m for m in rest if m + 1 < len(text) and text[m + 1] == "$"), None)
+        else:
+            close = rest[0] if rest else None
+        if close is None:
+            break
+        inside = range(at + width, close)
+        for i in inside:
+            if not text[i].isspace():
+                break
+            drop.add(i)
+        for i in reversed(inside):
+            if not text[i].isspace():
+                break
+            drop.add(i)
+        index = marks.index(close) + width
+    kept = [i for i in range(len(chars)) if i not in drop]
+    return [chars[i] for i in kept], [styles[i] for i in kept]
 
 
 def _inline_style(declarations: str) -> dict[str, str]:
@@ -267,16 +402,26 @@ def _computed(
     element: dict,
     rules: dict[str, dict[str, str]]
 ) -> dict[str, str]:
-    # The element's own look: the root rule every slide inherits, then the
-    # theme rules whose rightmost selector names only classes it carries, then
-    # its own style. A simplification of the CSS cascade that fits how
-    # DeckWerk themes are written.
+    # The element's own look, cascaded the way the browser does it for the
+    # text inside the box. Values the box inherits from the slide lose to
+    # rules that name the box; the box's own style beats those; and rules that
+    # name the node inside the box that holds the text beat everything,
+    # because that node inherits all the rest.
     classes = set(element.get("class") or [])
+    tiers: dict[int, list[tuple[int, int, dict[str, str]]]] = {0: [], 1: [], 3: []}
+    for order, (selector, declarations) in enumerate(rules.items()):
+        found = _match(selector, classes)
+        if found is not None:
+            tier, specificity = found
+            tiers[tier].append((specificity, order, declarations))
     style: dict[str, str] = {}
-    for selector, declarations in rules.items():
-        if _applies(selector, classes):
+    own = {k: str(v) for k, v in (element.get("style") or {}).items() if k in TEXT_PROPERTIES}
+    for tier in (0, 1, 2, 3):
+        if tier == 2:
+            style.update(own)
+            continue
+        for _, _, declarations in sorted(tiers[tier], key=lambda t: (t[0], t[1])):
             style.update({k: v for k, v in declarations.items() if k in TEXT_PROPERTIES})
-    style.update({k: str(v) for k, v in (element.get("style") or {}).items() if k in TEXT_PROPERTIES})
     # The box's own alignment is what DeckWerk lays the text out by.
     if element.get("align"):
         style["text-align"] = element["align"]
@@ -287,21 +432,112 @@ def _computed(
     return style
 
 
+def _inner_style(
+    inner: set[str],
+    outer: set[str],
+    rules: dict[str, dict[str, str]]
+) -> dict[str, str]:
+    # Rules that name a node inside a text box by its own classes, such as
+    # ".acc" on a span, in specificity order.
+    found = []
+    for order, (selector, declarations) in enumerate(rules.items()):
+        for part in _split(selector, ","):
+            if UNSUPPORTED_SELECTOR.search(part.replace(":is(", "")):
+                continue
+            *rest, last = _split(part, " ")
+            score = _compound(last, inner)
+            if score is None or not _classes_of(last) & inner:
+                continue
+            context = [_compound(c, outer | ANCESTOR_CLASSES | INNER_CLASSES) for c in rest]
+            if any(c is None for c in context):
+                continue
+            found.append((score + sum(context), order, declarations))
+    style: dict[str, str] = {}
+    for _, _, declarations in sorted(found, key=lambda f: (f[0], f[1])):
+        style.update({k: v for k, v in declarations.items() if k in TEXT_PROPERTIES and k != "text-align"})
+    return style
+
+
 def _applies(
     selector: str,
     classes: set[str]
 ) -> bool:
-    for part in selector.split(","):
-        words = part.split()
-        if not words:
+    return _match(selector, classes) is not None
+
+
+def _match(
+    selector: str,
+    classes: set[str]
+) -> tuple[int, int] | None:
+    # Which tier of the cascade a rule reaches a text box in, and its
+    # specificity there, or None. Tier 0: the rule names an ancestor and the
+    # box inherits it. Tier 1: the rule names the box. Tier 3: the rule names
+    # the node inside the box that holds the text.
+    best = None
+    for part in _split(selector, ","):
+        if UNSUPPORTED_SELECTOR.search(part.replace(":is(", "")):
             continue
-        last = words[-1]
-        if last == ROOT_SELECTOR:
-            return True
-        names = re.findall(r"\.([\w-]+)", last)
-        if last.startswith(".") and names and not re.search(r"[:\[#>+~*]", last) and set(names) <= classes:
-            return True
-    return False
+        compounds = _split(part, " ")
+        if not compounds:
+            continue
+        *outer, last = compounds
+        if _compound(last, INNER_CLASSES) is not None and not (_classes_of(last) - INNER_CLASSES):
+            tier, scope = 3, classes | ANCESTOR_CLASSES
+        elif _compound(last, classes) is not None:
+            tier, scope = 1, ANCESTOR_CLASSES
+        elif not outer and _compound(last, ANCESTOR_CLASSES) is not None:
+            tier, scope = 0, ANCESTOR_CLASSES
+        else:
+            continue
+        scores = [_compound(c, scope) for c in outer]
+        if any(score is None for score in scores):
+            continue
+        found = (tier, sum(scores) + _compound(last, classes | INNER_CLASSES | ANCESTOR_CLASSES))
+        if best is None or found > best:
+            best = found
+    return best
+
+
+def _split(
+    text: str,
+    separator: str
+) -> list[str]:
+    # Split at top level only, so ":is(.a, .b)" stays whole.
+    parts, depth, current = [], 0, []
+    for char in text:
+        depth += (char == "(") - (char == ")")
+        if depth == 0 and (char == separator or (separator == " " and char.isspace())):
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _classes_of(compound: str) -> set[str]:
+    return set(re.findall(r"\.([\w-]+)", re.sub(r":is\([^)]*\)", "", compound)))
+
+
+def _compound(
+    compound: str,
+    classes: set[str]
+) -> int | None:
+    # Specificity of a compound such as ".a.b:is(.c, .d)" if every class it
+    # needs is in classes, else None.
+    if re.sub(r":is\([^)]*\)|\.[\w-]+", "", compound):
+        return None
+    own = _classes_of(compound)
+    if not own <= classes:
+        return None
+    score = len(own)
+    for group in re.findall(r":is\(([^)]*)\)", compound):
+        options = [_compound(o, classes) for o in _split(group, ",")]
+        options = [o for o in options if o is not None]
+        if not options:
+            return None
+        score += max(options)
+    return score
 
 
 def read(path: str | pathlib.Path) -> Deck:
@@ -353,6 +589,7 @@ def _slide(
         transition="magic move" if raw.get("morphFromPrevious") else None,
         transition_duration=float(raw.get("morphDuration") or 1000) / 1000.0,
         builds=[_build(step) for step in raw.get("timeline") or []],
+        skipped=bool(raw.get("skipped")),
     )
     elements = sorted(
         raw.get("elements", []),
@@ -363,11 +600,19 @@ def _slide(
     largest_size = -1.0
     for element in elements:
         kind = element.get("type")
+        if kind == "text" and (element.get("table") or "<table" in (element.get("html") or "")):
+            table = _text_table(element, rules)
+            if table is not None:
+                slide.tables.append(table)
+            continue
         if kind == "text":
-            markup = element.get("html") or ""
-            if SLIDE_NUMBER_MARKER in markup:
-                continue
-            text, runs = rich_text(markup)
+            # DeckWerk writes the slide's position into the marker.
+            markup = SLIDE_NUMBER.sub(r"\g<1>%d" % (number,), element.get("html") or "")
+            card = _card(element)
+            if card is not None:
+                slide.shapes.append(card)
+            slide.shapes.extend(_edges(element))
+            text, runs, margins = _rich(markup, lambda inner, outer=set(element.get("class") or []): _inner_style(inner, outer, rules))
             if not text:
                 continue
             for value in _colors_in(markup):
@@ -378,10 +623,20 @@ def _slide(
                 y=element.get("y"),
                 w=element.get("w"),
                 h=element.get("h"),
-                style=_computed(element, rules),
+                style=_spaced(_computed(element, rules), margins, float(element.get("w") or 0.0)),
                 runs=runs,
                 id=element.get("id"),
+                rot=float(element.get("rot") or 0.0),
+                opacity=_opacity(element),
+                z=float(element.get("z") or 0.0),
+                fit=bool(element.get("autoFit")),
+                nowrap=bool(element.get("noWrap")),
+                padding=_padding((element.get("style") or {}).get("padding")),
+                columns=_columns(element.get("columns")),
             )
+            if SLIDE_NUMBER_MARKER in element.get("html", ""):
+                slide.numbers.append(item)
+                continue
             slide.items.append(item)
             if title_item is None and _is_title(element):
                 title_item = item
@@ -402,6 +657,10 @@ def _slide(
                 radius=float(element.get("borderRadius") or 0.0),
                 crop=(box["x"], box["y"], box["w"], box["h"]) if box else None,
                 id=element.get("id"),
+                rot=float(element.get("rot") or 0.0),
+                opacity=_opacity(element),
+                z=float(element.get("z") or 0.0),
+                adjust=next((dict(e) for e in element.get("effects") or [] if e.get("type") == "adjust"), None),
             ))
         elif kind == "table":
             slide.tables.append(Table(rows=element.get("rows", [])))
@@ -426,8 +685,14 @@ def _slide(
                 path_size=(size["w"], size["h"]) if size else None,
                 arrow_start=bool(element.get("arrowStart")),
                 arrow_end=bool(element.get("arrowEnd")),
+                arrow_start_style=element.get("arrowStartStyle") or "triangle",
+                arrow_end_style=element.get("arrowEndStyle") or "triangle",
+                arrow_start_size=_number(element.get("arrowStartSize") or element.get("arrowSize")),
+                arrow_end_size=_number(element.get("arrowEndSize") or element.get("arrowSize")),
+                cap=element.get("lineCap"),
                 opacity=float(element.get("opacity") if element.get("opacity") is not None else 1.0),
                 id=element.get("id"),
+                z=float(element.get("z") or 0.0),
             ))
         elif kind in ("web", "video"):
             slide.embeds.append(Embed(
@@ -442,20 +707,13 @@ def _slide(
                 autoplay=bool(element.get("autoplay")),
                 loop=bool(element.get("loop")),
                 id=element.get("id"),
+                z=float(element.get("z") or 0.0),
             ))
         elif kind == "html":
             markup = element.get("html") or ""
-            rows = _html_table(markup)
-            if rows:
-                slide.tables.append(Table(
-                    rows=rows,
-                    x=_number(element.get("x")),
-                    y=_number(element.get("y")),
-                    w=_number(element.get("w")),
-                    h=_number(element.get("h")),
-                    style=_computed(element, rules),
-                    id=element.get("id"),
-                ))
+            table = _text_table(element, rules)
+            if table is not None:
+                slide.tables.append(table)
             elif SLIDE_NUMBER_MARKER not in markup:
                 text = strip_html(markup)
                 if text:
@@ -485,6 +743,144 @@ def _build(step: dict) -> Build:
         effect=action.get("type") or "appear",
         trigger=trigger.get("on") or "click",
         delay=float(trigger.get("delay") or 0) / 1000.0,
+        by=action.get("by"),
+    )
+
+
+def _spaced(
+    style: dict[str, str],
+    margins: list[tuple[float, str]],
+    width: float = 0.0
+) -> dict[str, str]:
+    # The largest margin between the blocks inside a box acts as its
+    # paragraph spacing, unless the box sets its own.
+    size = re.match(r"\s*([\d.]+)px", style.get("font-size") or "")
+    em = float(size.group(1)) if size else 0.0
+    spacing = max([amount * (em if unit == "em" else 1.0) for amount, unit in margins if unit in ("px", "em")] or [0.0])
+    # A block of fixed height leaves the room its lines do not fill; the
+    # lines are estimated at half an em per character.
+    line = em * (float(style["line-height"]) if re.fullmatch(r"[\d.]+", style.get("line-height") or "") else 1.2)
+    gaps = []
+    for height, unit in margins:
+        if unit.startswith("tall") and em and width:
+            lines = max(1, -(-int(unit[4:]) * em * 0.5 // width))
+            gaps.append(max(0.0, height - lines * line))
+    if gaps:
+        spacing = max(spacing, sorted(gaps)[len(gaps) // 2])
+    if spacing and "paragraph-spacing" not in style:
+        style["paragraph-spacing"] = "%spx" % (spacing,)
+    return style
+
+
+def _opacity(element: dict) -> float:
+    value = element.get("opacity")
+    return float(value) if value is not None else 1.0
+
+
+def _padding(value: str | None) -> tuple[float, float, float, float] | None:
+    # CSS padding shorthand in px: one to four values.
+    sizes = [float(v) for v in re.findall(r"([\d.]+)px", value or "")]
+    if not sizes:
+        return None
+    sizes = (sizes * 4)[:4] if len(sizes) == 1 else sizes
+    if len(sizes) == 2:
+        sizes = sizes * 2
+    if len(sizes) == 3:
+        sizes = sizes + [sizes[1]]
+    return (sizes[0], sizes[1], sizes[2], sizes[3])
+
+
+def _columns(value: dict | None) -> tuple[int, float] | None:
+    if not value or int(value.get("count") or 1) < 2:
+        return None
+    return (int(value["count"]), float(value.get("gap") or 0.0))
+
+
+def _card(element: dict) -> Shape | None:
+    # A text box with a background or border draws as a rectangle under it.
+    style = element.get("style") or {}
+    fill = _colors_in(style.get("background-color") or "")
+    border = style.get("border") or ""
+    stroke = _colors_in(border)
+    width = re.search(r"([\d.]+)px", border)
+    if not fill and not (stroke and width and float(width.group(1)) > 0):
+        return None
+    radius = re.search(r"([\d.]+)px", style.get("border-radius") or "")
+    return Shape(
+        kind="rect",
+        x=float(element.get("x") or 0.0),
+        y=float(element.get("y") or 0.0),
+        w=float(element.get("w") or 0.0),
+        h=float(element.get("h") or 0.0),
+        rot=float(element.get("rot") or 0.0),
+        fill=fill[0] if fill else None,
+        stroke=stroke[0] if stroke and width and float(width.group(1)) > 0 else None,
+        stroke_width=float(width.group(1)) if width else 0.0,
+        radius=float(radius.group(1)) if radius else 0.0,
+        opacity=_opacity(element),
+        id=(element.get("id") or "") + "-card",
+        z=float(element.get("z") or 0.0) - 0.5,
+    )
+
+
+def _edges(element: dict) -> list[Shape]:
+    # A border on one side of a text box draws as a line along that side.
+    style = element.get("style") or {}
+    x, y = float(element.get("x") or 0.0), float(element.get("y") or 0.0)
+    w, h = float(element.get("w") or 0.0), float(element.get("h") or 0.0)
+    sides = {
+        "top": (x, y, w, 0.0),
+        "bottom": (x, y + h, w, 0.0),
+        "left": (x - h / 2.0, y + h / 2.0, h, 90.0),
+        "right": (x + w - h / 2.0, y + h / 2.0, h, 90.0),
+    }
+    lines = []
+    for side, (lx, ly, length, turn) in sides.items():
+        value = style.get("border-%s" % (side,)) or ""
+        width = re.search(r"([\d.]+)px", value)
+        colour = _colors_in(value)
+        if not width or not colour or float(width.group(1)) <= 0 or "none" in value:
+            continue
+        lines.append(Shape(
+            kind="line",
+            x=lx,
+            y=ly - float(width.group(1)) / 2.0,
+            w=length,
+            h=float(width.group(1)),
+            rot=turn,
+            stroke=colour[0],
+            stroke_width=float(width.group(1)),
+            opacity=_opacity(element),
+            id="%s-%s" % (element.get("id") or "", side),
+            z=float(element.get("z") or 0.0) - 0.5,
+        ))
+    return lines
+
+
+def _text_table(
+    element: dict,
+    rules: dict[str, dict[str, str]]
+) -> Table | None:
+    parsed = _parsed_table(element.get("html") or "")
+    if not parsed.rows:
+        return None
+    widths = (element.get("table") or {}).get("columnWidths")
+    table_style = re.search(r"<table[^>]*style=\"([^\"]*)\"", element.get("html") or "")
+    style = _computed(element, rules)
+    if table_style:
+        style.update(_inline_style(table_style.group(1)))
+    return Table(
+        rows=parsed.rows,
+        lines=parsed.lines,
+        looks=parsed.looks,
+        x=_number(element.get("x")),
+        y=_number(element.get("y")),
+        w=_number(element.get("w")),
+        h=_number(element.get("h")),
+        style=style,
+        id=element.get("id"),
+        z=float(element.get("z") or 0.0),
+        widths=[float(w) for w in widths] if widths else None,
     )
 
 
@@ -518,9 +914,13 @@ def _number(value: object) -> float | None:
 
 
 def _html_table(markup: str) -> list[list[str]]:
+    return _parsed_table(markup).rows
+
+
+def _parsed_table(markup: str) -> "_TableParser":
     parser = _TableParser()
     parser.feed(markup)
-    return parser.rows
+    return parser
 
 
 def _hex6(value: str) -> str:

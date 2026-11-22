@@ -22,6 +22,16 @@ class TextItem:
     style: dict[str, str] = field(default_factory=dict)
     runs: list[Run] = field(default_factory=list)
     id: str | None = None
+    # What DeckWerk draws that a plain text box does not: rotation in degrees
+    # clockwise, opacity, stacking order, shrink-to-fit, no wrapping, CSS
+    # padding (top, right, bottom, left) and equal columns (count, gap).
+    rot: float = 0.0
+    opacity: float = 1.0
+    z: float = 0.0
+    fit: bool = False
+    nowrap: bool = False
+    padding: tuple[float, float, float, float] | None = None
+    columns: tuple[int, float] | None = None
 
 
 @dataclass
@@ -33,6 +43,11 @@ class Table:
     h: float | None = None
     style: dict[str, str] = field(default_factory=dict)
     id: str | None = None
+    z: float = 0.0
+    widths: list[float] | None = None
+    # Cells with their line breaks, and each cell's own CSS look.
+    lines: list[list[str]] | None = None
+    looks: list[list[dict[str, str]]] | None = None
 
 
 @dataclass
@@ -47,6 +62,12 @@ class Image:
     radius: float = 0.0
     crop: tuple[float, float, float, float] | None = None
     id: str | None = None
+    rot: float = 0.0
+    opacity: float = 1.0
+    z: float = 0.0
+    # DeckWerk's photo adjustment: brightness, contrast, saturation, hue,
+    # exposure and temperature.
+    adjust: dict | None = None
 
 
 @dataclass
@@ -67,8 +88,15 @@ class Shape:
     path_size: tuple[float, float] | None = None
     arrow_start: bool = False
     arrow_end: bool = False
+    # DeckWerk's head style at each end (triangle when unset) and size.
+    arrow_start_style: str = "triangle"
+    arrow_end_style: str = "triangle"
+    arrow_start_size: float | None = None
+    arrow_end_size: float | None = None
+    cap: str | None = None
     opacity: float = 1.0
     id: str | None = None
+    z: float = 0.0
 
 
 @dataclass
@@ -84,6 +112,7 @@ class Embed:
     autoplay: bool = False
     loop: bool = False
     id: str | None = None
+    z: float = 0.0
 
     def label(self) -> str:
         name = self.title or pathlib.PurePosixPath(self.src).name
@@ -106,6 +135,8 @@ class Build:
     effect: str
     trigger: str = "click"
     delay: float = 0.0
+    # "paragraph" when each paragraph of a text box comes in on its own.
+    by: str | None = None
 
 
 @dataclass
@@ -122,6 +153,9 @@ class Slide:
     transition: str | None = None
     transition_duration: float = 1.0
     builds: list[Build] = field(default_factory=list)
+    skipped: bool = False
+    # Slide-number boxes, with the number written in; kept out of items.
+    numbers: list[TextItem] = field(default_factory=list)
 
     def body_items(self) -> list[TextItem]:
         seen: set[str] = set()

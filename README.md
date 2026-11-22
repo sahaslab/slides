@@ -41,7 +41,9 @@ slides dump talk.key -o talk.md
 slides convert talk/ -f keynote
 ```
 
-Keynote builds the deck itself, so you can open and edit the result like any other Keynote deck. The text keeps its fonts, colours, alignment and spacing, and the images keep their crops and masks. Shapes, videos, equations, builds and Magic Move transitions come across too. Use `-f pdf` to get a PDF instead. A 68-slide deck takes about a minute to convert.
+Keynote builds the deck itself, so you can open and edit the result like any other Keynote deck. The text keeps its fonts, colours, weights, letter spacing, alignment and spacing, and each box keeps the place DeckWerk anchors its text, so text that Keynote sets a little taller or shorter stays where DeckWerk draws it. The images keep their crops, masks, rotation, opacity and photo adjustments, and the objects keep DeckWerk's stacking order. Shapes, arrowheads, tables, videos, equations, slide numbers, skipped slides, builds (paragraph builds included) and Magic Move transitions come across too. Use `-f pdf` to get a PDF instead. A 68-slide deck takes about a minute to convert.
+
+Some layouts have no Keynote equivalent and come across approximately: text laid out with CSS flexbox, row and column builds on tables, table borders, and boxes whose paragraphs have different spacing.
 
 ### Match your plots to a deck
 

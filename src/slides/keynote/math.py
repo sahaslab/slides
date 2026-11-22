@@ -127,15 +127,11 @@ def process_presentation(
     ]
     modified_components: dict[str, list[str]] = {}
     total = 0
+    files = slide_files(index_dir)
     for number, slide_archive_id in targets:
-        # Exact names only: a bare "Slide-<id>*" glob also catches longer ids.
-        slide_files = sorted(
-            list(index_dir.glob("Slide-%s.iwa.yaml" % (slide_archive_id,)))
-            + list(index_dir.glob("Slide-%s-*.iwa.yaml" % (slide_archive_id,)))
-        )
-        if not slide_files:
+        slide_file = files.get(str(slide_archive_id))
+        if slide_file is None:
             continue
-        slide_file = slide_files[-1]
         locator = slide_file.name.replace(".iwa.yaml", "")
         slide_data = load(slide_file)
         styles = {**sheet_styles, **archive_objects(slide_data)}
@@ -151,6 +147,19 @@ def process_presentation(
         register_components(package, modified_components, component, style)
         dump(meta, meta_path)
     return total
+
+
+def slide_files(index_dir: pathlib.Path) -> dict[str, pathlib.Path]:
+    # Keynote names a slide's file by its component, which is not always
+    # "Slide-<id>" (the first slide's can be plain "Slide"), so find each
+    # slide by the archive inside.
+    found = {}
+    for path in index_dir.glob("Slide*.iwa.yaml"):
+        for chunk in load(path).get("chunks", []):
+            for arch in chunk.get("archives", []):
+                if arch.get("objects") and arch["objects"][0].get("_pbtype") == "KN.SlideArchive":
+                    found[str(arch["header"]["identifier"])] = path
+    return found
 
 
 def first_free_id(
@@ -261,6 +270,7 @@ def convert_storage(
     new_archives: list[dict] = []
     last_pos = 0
     for start, end, eq_source in matches:
+        eq_source = keynote_latex(eq_source, full_text[start:start + 2] == "$$")
         start16 = utf16_len(full_text[:start])
         shift_points.append((start16, start16 + utf16_len(full_text[start:end])))
         properties = text_properties(host_style(obj, start16), styles)
@@ -292,6 +302,19 @@ def convert_storage(
     attachments = obj.get("tableAttachment", {}).get("entries", []) + new_attachments
     obj["tableAttachment"] = {"entries": sorted(attachments, key=lambda entry: entry["characterIndex"])}
     return new_archives
+
+
+def keynote_latex(
+    latex: str,
+    display: bool
+) -> str:
+    # TeX sets $...$ in text style; Keynote sets every equation as display
+    # math unless told otherwise.
+    # Keynote's LaTeX does not take \\textcolor{#hex}; keep what it colours.
+    latex = re.sub(r"\\textcolor\{[^}]*\}", "", latex)
+    if display or latex.startswith(("\\displaystyle", "\\textstyle")):
+        return latex
+    return "\\textstyle " + latex
 
 
 def within_paragraphs(
