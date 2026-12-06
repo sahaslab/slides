@@ -137,6 +137,10 @@ class Build:
     delay: float = 0.0
     # "paragraph" when each paragraph of a text box comes in on its own.
     by: str | None = None
+    # How it looks ("dissolve", "draw", "wipe"; None appears at once) and for
+    # how many seconds, when the deck says.
+    animation: str | None = None
+    duration: float | None = None
 
 
 @dataclass

@@ -82,7 +82,7 @@ def test_each_build_chunk_names_its_builds_uuid(tmp_path):
 def test_keynotes_own_movie_build_stays_and_autoplays(tmp_path):
     # Keynote gives each movie it makes a Start Movie build on click.
     finisher, data, slide, entry = a_slide(tmp_path)
-    own, (own_chunk,) = finisher._build_pair("999", STEP, "click", False)
+    own, (own_chunk,) = finisher._build_pair("999", STEP, "click", False, False)
     finish.chunk(data).extend([own, own_chunk])
     slide["objects"][0]["builds"] = [{"identifier": own["header"]["identifier"]}]
     slide["objects"][0]["buildChunks"] = [{"identifier": own_chunk["header"]["identifier"]}]
@@ -91,3 +91,38 @@ def test_keynotes_own_movie_build_stays_and_autoplays(tmp_path):
     assert listed[0] == own["header"]["identifier"] and len(listed) == 2
     assert own_chunk["objects"][0]["automatic"] is True
     assert clicks == 1
+
+
+def test_deckwerk_delays_become_keynote_gaps():
+    steps = [
+        {"trigger": "click", "target": "a", "delay": 0.0},
+        {"trigger": "withPrev", "target": "b", "delay": 0.0},
+        {"trigger": "withPrev", "target": "c", "delay": 0.12},
+        {"trigger": "withPrev", "target": "d", "delay": 0.12},
+        {"trigger": "withPrev", "target": "e", "delay": 0.24},
+        {"trigger": "afterPrev", "target": "f", "delay": 0.1},
+        {"trigger": "click", "target": "g", "delay": 0.0},
+    ]
+    timed = finish._keynote_timing([dict(s, duration=0.4) for s in steps])
+    assert [s["trigger"] for s in timed] == ["click", "withPrev", "withPrev", "withPrev", "withPrev", "withPrev", "click"]
+    assert [round(s["delay"], 6) for s in timed] == [0.0, 0.0, 0.12, 0.0, 0.12, round(0.24 + 0.4 + 0.1 - 0.24, 6), 0.0]
+
+
+def test_deckwerk_animations_become_keynote_effects(tmp_path):
+    finisher, data, slide, entry = a_slide(tmp_path)
+    def look(step: dict, drawn: bool) -> tuple:
+        build, (chunk,) = finisher._build_pair("5", dict(STEP, **step), "click", True, drawn)
+        attributes = build["objects"][0]["attributes"]["animationAttributes"]
+        return attributes["effect"], attributes["duration"], chunk["objects"][0]["duration"]
+    assert look({"animation": "draw", "duration": 0.9}, True) == ("com.apple.iWork.Keynote.LineDraw", 0.9, 0.9)
+    assert look({"animation": "draw"}, False) == ("apple:wipe", 0.6, 0.6)
+    assert look({"animation": "dissolve", "duration": 0.45}, False)[0] == "apple:dissolve"
+    assert look({"animation": None}, False) == ("none", 0.0, 0.0)
+
+
+def test_css_colours_are_read_with_their_alpha():
+    from slides import color
+    assert color.to_rgba("rgb(255, 0, 51)") == (1.0, 0.0, 0.2, 1.0)
+    assert color.to_rgba("rgba(0, 0, 0, 0.5)")[3] == 0.5
+    assert color.to_rgba("#fff") == (1.0, 1.0, 1.0, 1.0)
+    assert color.to_rgb("#336699") == (0.2, 0.4, 0.6)

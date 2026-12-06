@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-f",
         "--format",
         required=True,
-        choices=["deckwerk", "pptx", "keynote", "pdf"],
+        choices=["deckwerk", "pptx", "keynote", "keynote-automation", "pdf"],
     )
     convert.add_argument("-o", "--output", default=None)
     convert.add_argument("--deckwerk-root", default=None)

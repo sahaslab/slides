@@ -11,8 +11,10 @@ from collections.abc import Iterator
 DISPLAY = re.compile(r"\$\$(?!\s)((?:[^$\n]|\n(?!\n))+?)(?<!\s)\$\$")
 # Pandoc's rules, so prices stay text: the opening $ has a non-space after it,
 # the closing $ a non-space before it and no digit after it, and \$ is never
-# a delimiter (it may sit inside the math).
-INLINE = re.compile(r"(?<![\\$])\$(?!\s)((?:[^$\\\n]|\\.|\n(?!\n))+?)(?<!\s)\$(?![$\d])")
+# a delimiter (it may sit inside the math). A digit may follow math that holds
+# TeX, as in $\alpha$2, which DeckWerk renders.
+INLINE = re.compile(r"(?<![\\$])\$(?!\s)((?:[^$\\\n]|\\.|\n(?!\n))+?)(?<!\s)\$(?!\$)")
+TEX = re.compile(r"[\\_^{}]")
 PLACEHOLDER = "\N{OBJECT REPLACEMENT CHARACTER}"
 # Only used when the host paragraph's style chain does not set the property.
 FALLBACK_FONT = "HelveticaNeue"
@@ -45,6 +47,8 @@ def find_equations(text: str) -> list[tuple[int, int, str]]:
         taken.append((match.start(), match.end()))
     for match in INLINE.finditer(text):
         if any(start <= match.start() < end for start, end in taken):
+            continue
+        if text[match.end():match.end() + 1].isdigit() and not TEX.search(match.group(1)):
             continue
         found.append((match.start(), match.end(), match.group(1).strip()))
     found.sort(key=lambda item: item[0])

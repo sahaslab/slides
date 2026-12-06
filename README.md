@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-333333?logo=python&logoColor=white">
+  <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-333333?logo=python&logoColor=white">
   <img alt="Platform macOS" src="https://img.shields.io/badge/platform-macOS-333333?logo=apple&logoColor=white">
   <img alt="Install with uv" src="https://img.shields.io/badge/install_with-uv-333333?logo=uv&logoColor=white">
 </p>
@@ -41,7 +41,9 @@ slides dump talk.key -o talk.md
 slides convert talk/ -f keynote
 ```
 
-Keynote builds the deck itself, so you can open and edit the result like any other Keynote deck. The text keeps its fonts, colours, weights, letter spacing, alignment and spacing, and each box keeps the place DeckWerk anchors its text, so text that Keynote sets a little taller or shorter stays where DeckWerk draws it. The images keep their crops, masks, rotation, opacity and photo adjustments, and the objects keep DeckWerk's stacking order. Shapes, arrowheads, tables, videos, equations, slide numbers, skipped slides, builds (paragraph builds included) and Magic Move transitions come across too. Use `-f pdf` to get a PDF instead. A 68-slide deck takes about a minute to convert.
+`slides` writes the deck in Keynote's own interchange format (`.keyx`), and Keynote opens it and saves it as a normal `.key` file. You can open and edit the result like any other Keynote deck. The text keeps its fonts, colours, weights, letter spacing, alignment and spacing. The images keep their crops, masks, rotation, opacity and photo adjustments, and the objects keep DeckWerk's stacking order. Shapes, lines and arrows (curved ones included) become Keynote shapes that you can edit. Tables, videos, equations, slide numbers, skipped slides and Magic Move transitions come across too. Builds keep their order, timing and look: dissolve, line draw, wipe or appear, and paragraph builds. Use `-f pdf` to get a PDF instead. A 68-slide deck takes about a minute to convert.
+
+The older route, `-f keynote-automation`, has Keynote lay out each slide through its scripting instead. It is slower and draws shapes as pictures, but it works with versions of Keynote that can't open `.keyx` files.
 
 Some layouts have no Keynote equivalent and come across approximately: text laid out with CSS flexbox, row and column builds on tables, table borders, and boxes whose paragraphs have different spacing.
 
@@ -114,7 +116,7 @@ Converting a deck to DeckWerk uses DeckWerk's own importer, so it needs a copy o
 ## Development
 
 ```bash
-conda create -n slides python=3.12
+conda create -n slides python=3.13
 conda activate slides
 pip install uv
 cd path/to/slides

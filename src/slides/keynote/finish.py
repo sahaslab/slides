@@ -9,9 +9,10 @@ from slides.keynote import math
 # CSS text-align to TSWP's paragraph alignment values.
 ALIGNMENT = {"left": "TATvalue0", "right": "TATvalue1", "center": "TATvalue2", "justify": "TATvalue3"}
 NULL_CHARACTER_STYLE = "character-style-null"
-# DeckWerk's one build action, as the build Keynote users reach for first.
-EFFECTS = {"appear": "apple:dissolve"}
-BUILD_DURATION = 0.4
+# DeckWerk's build animations as Keynote's effects, and DeckWerk's default
+# length of each. No animation appears at once; others become a dissolve.
+EFFECTS = {"dissolve": "apple:dissolve", "draw": "com.apple.iWork.Keynote.LineDraw", "wipe": "apple:wipe", None: "none"}
+DURATIONS = {"dissolve": 1.0, "draw": 0.6, "wipe": 1.0, None: 0.0}
 BUILD_TYPE = 8
 # CSS vertical-align to the frame alignment of a text box's shape style.
 VERTICAL = {"top": "kFrameAlignTop", "middle": "kFrameAlignMiddle", "bottom": "kFrameAlignBottom"}
@@ -148,20 +149,22 @@ class Finisher:
                 own["automatic"] = True
         info = archive["header"]["messageInfos"][0].setdefault("objectReferences", [])
         uuids = entry.setdefault("objectUuidMapEntries", [])
-        for step in want["builds"]:
-            # Keynote makes a movie's own start build; only appearing and
-            # disappearing become builds here.
-            if step["effect"] not in ("appear", "disappear"):
-                continue
+        # Keynote makes a movie's own start build; only appearing and
+        # disappearing become builds here.
+        steps = [step for step in want["builds"] if step["effect"] in ("appear", "disappear")]
+        for step in _keynote_timing(steps):
             targets = [d for d in drawables if source[d].get("id") == step["target"]]
             for index, drawable in enumerate(targets):
                 trigger = step["trigger"] if index == 0 else "withPrev"
                 # A table's archive lives outside the slide's file.
                 text = drawable in by_id and kind(by_id[drawable]) == "TSWP.ShapeInfoArchive"
+                # Keynote draws only a stroke; DeckWerk wipes in text and
+                # pictures it is asked to draw.
+                drawn = text and "text" not in source[drawable]
                 # DeckWerk reveals a paragraph build one paragraph per click,
                 # or as a cascade when the step follows another.
                 parts = _paragraph_count(source[drawable].get("text", "")) if text and step.get("by") == "paragraph" else 1
-                build, chunks = self._build_pair(drawable, step, trigger, text, parts)
+                build, chunks = self._build_pair(drawable, step, trigger, text, drawn, parts)
                 data["chunks"][0]["archives"].extend([build] + chunks)
                 body["builds"].append({"identifier": build["header"]["identifier"]})
                 info.append(build["header"]["identifier"])
@@ -179,8 +182,13 @@ class Finisher:
         step: dict,
         trigger: str,
         text: bool,
+        drawn: bool,
         parts: int = 1
     ) -> tuple[dict, list[dict]]:
+        animation = step.get("animation")
+        if animation == "draw" and not drawn:
+            animation = "wipe"
+        duration = _duration(step)
         build_id = str(self.next_id)
         self.next_id += 1
         identity = _uuid()
@@ -197,8 +205,8 @@ class Finisher:
                     "ChartRotation3D": 60.0,
                     "animationAttributes": {
                         "animationType": "Out" if step["effect"] == "disappear" else "In",
-                        "effect": EFFECTS.get(step["effect"], EFFECTS["appear"]),
-                        "duration": BUILD_DURATION,
+                        "effect": EFFECTS.get(animation, EFFECTS["dissolve"]),
+                        "duration": duration,
                         "delay": 0.0,
                         "randomNumberSeed": random.getrandbits(31),
                         "writingDirectionIsRtl": False,
@@ -223,7 +231,7 @@ class Finisher:
                     # starting with the previous one does not.
                     "referent": when != "withPrev",
                     "delay": float(step.get("delay") or 0.0) if part == 0 else 0.0,
-                    "duration": BUILD_DURATION,
+                    "duration": duration,
                     "buildChunkIdentifier": {"buildChunkId": part + 1, "buildId": identity},
                     "buildId": identity,
                 }],
@@ -464,6 +472,36 @@ def _character_defaults(text: dict) -> dict:
             "type": "TSDDropShadow",
         }
     return props
+
+
+def _duration(step: dict) -> float:
+    if step.get("duration") is not None:
+        return float(step["duration"])
+    return DURATIONS.get(step.get("animation"), DURATIONS["dissolve"])
+
+
+def _keynote_timing(steps: list[dict]) -> list[dict]:
+    # DeckWerk starts a with-previous step its delay after the click (never
+    # before the step above it), and an after-previous step its delay after
+    # everything before it ends. Keynote starts every automatic build its
+    # delay after the build before it starts, so each becomes that gap.
+    timed = []
+    anchor = start = latest = 0.0
+    for step in steps:
+        delay = float(step.get("delay") or 0.0)
+        before = start
+        if step["trigger"] == "click":
+            anchor, start, latest = 0.0, delay, 0.0
+            timed.append(dict(step, delay=delay))
+        else:
+            if step["trigger"] == "afterPrev":
+                anchor = latest
+                start = anchor + delay
+            else:
+                start = max(start, anchor + delay)
+            timed.append(dict(step, trigger="withPrev", delay=start - before))
+        latest = max(latest, start + _duration(step))
+    return timed
 
 
 def _paragraph_count(text: str) -> int:

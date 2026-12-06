@@ -1,6 +1,8 @@
 import json
 import pathlib
+from slides.readers import deckwerk
 from slides.readers.deckwerk import read, rich_text
+from slides.model import Shape
 from slides.keynote import build, finish, math
 
 THEME = """
@@ -59,6 +61,12 @@ def test_slide_numbers_are_written_in_and_kept_out_of_the_body(tmp_path):
     slide = deck.slides[0]
     assert [i.text for i in slide.items] == ["Body"]
     assert [i.text for i in slide.numbers] == ["1"]
+
+
+def test_an_empty_slide_number_marker_is_filled_and_hidden_ones_dropped(tmp_path):
+    marker = a_text("<span data-slide-number=\"\"></span>", id="n")
+    assert [i.text for i in read(a_deck(tmp_path, [marker])).slides[0].numbers] == ["1"]
+    assert read(a_deck(tmp_path, [marker], hideSlideNumber=True)).slides[0].numbers == []
 
 
 def test_box_fields_the_keynote_builder_needs_are_read(tmp_path):
@@ -169,11 +177,11 @@ def test_drawables_restack_in_deckwerk_order():
 def test_a_paragraph_build_makes_one_chunk_per_paragraph_and_disappear_builds_out(tmp_path):
     finisher = a_finisher(tmp_path)
     step = {"target": "a", "effect": "appear", "trigger": "click", "delay": 0.0, "by": "paragraph"}
-    build_archive, chunks = finisher._build_pair("5", step, "click", True, 3)
+    build_archive, chunks = finisher._build_pair("5", step, "click", True, False, 3)
     assert build_archive["objects"][0]["delivery"] == "By Paragraph"
     assert [c["objects"][0]["buildChunkIdentifier"]["buildChunkId"] for c in chunks] == [1, 2, 3]
     assert not any(c["objects"][0]["automatic"] for c in chunks)
-    gone, _ = finisher._build_pair("5", dict(step, effect="disappear", by=None), "click", True)
+    gone, _ = finisher._build_pair("5", dict(step, effect="disappear", by=None), "click", True, False)
     assert gone["objects"][0]["attributes"]["animationAttributes"]["animationType"] == "Out"
 
 
@@ -268,3 +276,11 @@ def test_a_border_on_one_side_draws_a_line_there(tmp_path):
     element = a_text("Hi", style={"border-top": "2px solid #2c403b"})
     shapes = read(a_deck(tmp_path, [element])).slides[0].shapes
     assert [(s.kind, s.x, s.y, s.w, s.stroke) for s in shapes] == [("line", 100.0, 199.0, 800.0, "#2c403b")]
+
+
+def test_a_bent_line_becomes_a_curved_path():
+    line = Shape(kind="line", x=100.0, y=99.0, w=200.0, h=2.0, stroke="#000", stroke_width=2.0, arrow_end=True, id="a")
+    curve = deckwerk._curved(line, {"x": 200, "y": 40})
+    assert curve.kind == "path" and curve.id == "a" and curve.arrow_end and curve.rot == 0.0
+    assert (curve.x, curve.y, curve.w, curve.h) == (92.0, 32.0, 216.0, 76.0)
+    assert curve.path == "M8.00 68.00 Q108.00 8.00 208.00 68.00"

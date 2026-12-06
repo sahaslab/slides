@@ -382,3 +382,7 @@ def archive_ids(path: pathlib.Path) -> list[str]:
 
 def digest(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_finds_tex_followed_by_a_digit() -> None:
+    assert math.find_equations("$\\alpha$2") == [(0, 8, "\\alpha")]
