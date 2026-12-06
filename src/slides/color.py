@@ -1,12 +1,28 @@
+import re
 import math
 
+# CSS rgb() and rgba(), channels 0-255 and an optional alpha.
+FUNCTIONAL = re.compile(r"rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)")
 LUMA = (0.2126, 0.7152, 0.0722)
 HALVINGS = 24
 
 
 def to_rgb(value: str) -> tuple[float, float, float]:
-    text = value.lstrip("#")
-    return tuple(int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    return to_rgba(value)[:3]
+
+
+def to_rgba(value: str) -> tuple[float, float, float, float]:
+    # A hex colour (#rgb, #rrggbb or #rrggbbaa) or CSS rgb() and rgba().
+    found = FUNCTIONAL.fullmatch(value.strip())
+    if found:
+        alpha = found.group(4) or "1"
+        a = float(alpha[:-1]) / 100.0 if alpha.endswith("%") else float(alpha)
+        return tuple(float(found.group(i)) / 255.0 for i in (1, 2, 3)) + (a,)
+    text = value.strip().lstrip("#")
+    if len(text) == 3:
+        text = "".join(c * 2 for c in text)
+    a = int(text[6:8], 16) / 255.0 if len(text) == 8 else 1.0
+    return tuple(int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4)) + (a,)
 
 
 def to_hex(

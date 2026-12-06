@@ -15,7 +15,7 @@ def run(args: argparse.Namespace) -> int:
         return _to_deckwerk(args, source)
     if route in (("deckwerk", "pptx"), ("keynote", "pptx")):
         return _to_pptx(args, source)
-    if route in (("deckwerk", "keynote"), ("pptx", "keynote")):
+    if kind in ("deckwerk", "pptx") and args.format in ("keynote", "keynote-automation"):
         return _to_keynote(args, source, kind)
     if route in (("deckwerk", "pdf"), ("keynote", "pdf"), ("pptx", "pdf")):
         return _to_pdf(args, source, kind)
@@ -61,14 +61,18 @@ def _to_keynote(
     source: pathlib.Path,
     kind: str
 ) -> int:
-    from slides.keynote import build, export
+    from slides.keynote import build, export, keyx
     out = pathlib.Path(args.output) if args.output else source.with_suffix(".key")
     if taken(out):
         return 1
+    # Keynote imports a PowerPoint file itself. A DeckWerk deck goes through
+    # Keynote's interchange format, or is laid out by scripting Keynote.
     if kind == "pptx":
         export.open_and_save(source, out)
-    else:
+    elif args.format == "keynote-automation":
         build.build(readers.read(source), out)
+    else:
+        keyx.build(readers.read(source), out)
     sys.stdout.write("%s\n" % (out,))
     return 0
 
@@ -78,14 +82,14 @@ def _to_pdf(
     source: pathlib.Path,
     kind: str
 ) -> int:
-    from slides.keynote import build, export
+    from slides.keynote import export, keyx
     out = pathlib.Path(args.output) if args.output else source.with_suffix(".pdf")
     if taken(out):
         return 1
     if kind == "deckwerk":
         with tempfile.TemporaryDirectory(prefix="slides-pdf-") as staging:
             deck = pathlib.Path(staging) / "deck.key"
-            build.build(readers.read(source), deck)
+            keyx.build(readers.read(source), deck)
             export.export_pdf(deck, out)
     else:
         export.export_pdf(source, out)

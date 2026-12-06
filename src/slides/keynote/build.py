@@ -15,7 +15,8 @@ from slides.writers import pptx as layout
 # One osascript run reads a JSON spec and lays out every slide; a headless
 # pass then sets what Keynote's scripting cannot (backgrounds, alignment),
 # and slides math turns $...$ into native equations.
-SCRIPT = """
+# Opens the deck at the given path and stops if it was open already.
+OPEN = """
 ObjC.import("Foundation");
 function readSpec(path) {
   var s = $.NSString.stringWithContentsOfFileEncodingError(
@@ -35,12 +36,11 @@ for (var w = 0; w < 100; w++) {
   delay(0.1);
 }
 if (before.indexOf(doc.id()) !== -1) { throw new Error("the output deck was already open"); }
-doc.width = spec.width;
-doc.height = spec.height;
-var blank = doc.slideLayouts.byName("Blank");
-var where = "opening";
-var fitted = [];
-try {
+"""
+
+# What both routes share: setting a face, turning, styling text, making a
+# slide's tables, and its notes, skip and transition.
+HELPERS = """
 // A face Keynote will not take (some variable-font instances) falls back
 // to its family, then to the default, rather than failing the whole deck.
 function face(set, s) {
@@ -53,7 +53,7 @@ function face(set, s) {
 // Rotation is set after the size, as Keynote turns an item about its centre.
 // Keynote turns counterclockwise, DeckWerk clockwise.
 function turn(item, t) {
-  if (t.rot) { item.rotation = (360 - t.rot %% 360) %% 360; }
+  if (t.rot) { item.rotation = (360 - t.rot % 360) % 360; }
   if (t.opacity !== undefined && t.opacity < 1) { item.opacity = Math.round(t.opacity * 100); }
 }
 function look(text, s) {
@@ -61,6 +61,73 @@ function look(text, s) {
   if (s.size) { text.size = s.size; }
   if (s.color) { text.color = s.color; }
 }
+function addTables(slide, want, n) {
+  for (var i = 0; i < want.tables.length; i++) {
+    var tb = want.tables[i];
+    where = "slide " + (n + 1) + ", table " + (i + 1);
+    slide.tables.push(app.Table({
+      rowCount: tb.rows.length,
+      columnCount: tb.columns,
+      position: {x: tb.x, y: tb.y},
+      width: tb.w,
+      height: tb.h
+    }));
+    var made = slide.tables[slide.tables.length - 1];
+    made.headerColumnCount = 0;
+    made.footerRowCount = 0;
+    var all = made.cellRange;
+    face(function (name) { all.fontName = name; }, tb.style);
+    all.fontSize = tb.style.size;
+    all.textColor = tb.style.color;
+    all.backgroundColor = tb.fill;
+    if (tb.cells) { all.alignment = tb.align; }
+    if (tb.widths) {
+      for (var c = 0; c < tb.widths.length; c++) { made.columns[c].width = tb.widths[c]; }
+    }
+    for (var r = 0; r < tb.rows.length; r++) {
+      for (var c = 0; c < tb.rows[r].length; c++) {
+        made.rows[r].cells[c].value = tb.rows[r][c];
+      }
+    }
+    // DeckWerk styles each cell itself; Keynote's header row would not match.
+    if (tb.cells) {
+      made.headerRowCount = 0;
+      for (var r = 0; r < tb.cells.length; r++) {
+        for (var c = 0; c < tb.cells[r].length; c++) {
+          var own = tb.cells[r][c];
+          var cell = made.rows[r].cells[c];
+          if (own.color) { cell.textColor = own.color; }
+          if (own.fill) { cell.backgroundColor = own.fill; }
+          if (own.font) { face(function (name) { cell.fontName = name; }, {font: own.font}); }
+          if (own.size) { cell.fontSize = own.size; }
+          if (own.align) { cell.alignment = own.align === "justify" ? "justify" : own.align; }
+        }
+      }
+    }
+  }
+}
+function wrapUp(doc, slide, want, n) {
+  where = "slide " + (n + 1) + ", notes and transition";
+  slide.presenterNotes = want.notes;
+  if (want.skipped) { slide.skipped = true; }
+  if (want.transition && n > 0) {
+    doc.slides[n - 1].transitionProperties = {
+      transitionEffect: want.transition,
+      transitionDuration: want.transitionDuration,
+      automaticTransition: false
+    };
+  }
+}
+"""
+
+# Lays out every slide of a blank deck from the spec.
+SCRIPT = """
+doc.width = spec.width;
+doc.height = spec.height;
+var blank = doc.slideLayouts.byName("Blank");
+var where = "opening";
+var fitted = [];
+try {
 for (var n = 0; n < spec.slides.length; n++) {
   var want = spec.slides[n];
   where = "slide " + (n + 1);
@@ -125,59 +192,8 @@ for (var n = 0; n < spec.slides.length; n++) {
     // Keynote keeps them however the text's size changes.
     turn(item, t);
   }
-  for (var i = 0; i < want.tables.length; i++) {
-    var tb = want.tables[i];
-    where = "slide " + (n + 1) + ", table " + (i + 1);
-    slide.tables.push(app.Table({
-      rowCount: tb.rows.length,
-      columnCount: tb.columns,
-      position: {x: tb.x, y: tb.y},
-      width: tb.w,
-      height: tb.h
-    }));
-    var made = slide.tables[slide.tables.length - 1];
-    made.headerColumnCount = 0;
-    made.footerRowCount = 0;
-    var all = made.cellRange;
-    face(function (name) { all.fontName = name; }, tb.style);
-    all.fontSize = tb.style.size;
-    all.textColor = tb.style.color;
-    all.backgroundColor = tb.fill;
-    if (tb.cells) { all.alignment = tb.align; }
-    if (tb.widths) {
-      for (var c = 0; c < tb.widths.length; c++) { made.columns[c].width = tb.widths[c]; }
-    }
-    for (var r = 0; r < tb.rows.length; r++) {
-      for (var c = 0; c < tb.rows[r].length; c++) {
-        made.rows[r].cells[c].value = tb.rows[r][c];
-      }
-    }
-    // DeckWerk styles each cell itself; Keynote's header row would not match.
-    if (tb.cells) {
-      made.headerRowCount = 0;
-      for (var r = 0; r < tb.cells.length; r++) {
-        for (var c = 0; c < tb.cells[r].length; c++) {
-          var own = tb.cells[r][c];
-          var cell = made.rows[r].cells[c];
-          if (own.color) { cell.textColor = own.color; }
-          if (own.fill) { cell.backgroundColor = own.fill; }
-          if (own.font) { face(function (name) { cell.fontName = name; }, {font: own.font}); }
-          if (own.size) { cell.fontSize = own.size; }
-          if (own.align) { cell.alignment = own.align === "justify" ? "justify" : own.align; }
-        }
-      }
-    }
-  }
-  where = "slide " + (n + 1) + ", notes and transition";
-  slide.presenterNotes = want.notes;
-  if (want.skipped) { slide.skipped = true; }
-  if (want.transition && n > 0) {
-    doc.slides[n - 1].transitionProperties = {
-      transitionEffect: want.transition,
-      transitionDuration: want.transitionDuration,
-      automaticTransition: false
-    };
-  }
+  addTables(slide, want, n);
+  wrapUp(doc, slide, want, n);
 }
 where = "saving";
 doc.save();
@@ -258,11 +274,11 @@ def build(
         path = work / "deck.json"
         path.write_text(json.dumps(spec))
         shutil.copyfile(BLANK, out)
-        script = SCRIPT % (
+        script = OPEN % (
             jxa.literal(str(path)),
             jxa.literal(jxa.app_name()),
             jxa.literal(str(out.resolve())),
-        )
+        ) + HELPERS + SCRIPT
         result = jxa.run_json(script)
         for n, i, ratio in result.get("fitted", []):
             _shrink(spec["slides"][n]["texts"][i], ratio)
@@ -303,7 +319,7 @@ class Spec:
         texts = []
         for index, item in enumerate(slide.items + slide.numbers):
             role = "title" if item.role == "title" else "body"
-            fallback = layout._scaled(layout.TITLE_BOX, self.deck) if role == "title" else layout._body_slot(index, len(slide.items), self.deck)
+            fallback = layout._scaled(layout.TITLE_BOX, self.deck) if role == "title" else layout._body_slot(index, max(len(slide.items), 1), self.deck)
             texts.append(dict(self._text(item, layout._geometry(item) or fallback, styles[role]), id=item.id))
         # Shapes go down first, under pictures and text, as DeckWerk's cards
         # and rules sit under what they frame.
@@ -346,7 +362,7 @@ class Spec:
             "transition": slide.transition,
             "transitionDuration": slide.transition_duration,
             "builds": [
-                {"target": b.target, "effect": b.effect, "trigger": b.trigger, "delay": b.delay, "by": b.by}
+                {"target": b.target, "effect": b.effect, "trigger": b.trigger, "delay": b.delay, "by": b.by, "animation": b.animation, "duration": b.duration}
                 for b in slide.builds
             ],
         }

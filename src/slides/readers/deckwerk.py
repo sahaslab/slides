@@ -1,6 +1,8 @@
 import re
 import json
+import math
 import pathlib
+import dataclasses
 from collections.abc import Callable
 from html.parser import HTMLParser
 from slides.model import Build, Run, Shape, ColorUse, Deck, Embed, Image, Slide, Table, TextItem
@@ -12,7 +14,8 @@ RGB = re.compile(r"rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)")
 HEX6 = re.compile(r"#([0-9a-fA-F]{6})\b")
 HEX3 = re.compile(r"#([0-9a-fA-F]{3})\b")
 SLIDE_NUMBER_MARKER = "data-slide-number"
-SLIDE_NUMBER = re.compile(r"(<[^>]*data-slide-number[^>]*>)#")
+# DeckWerk writes the number over whatever the marker holds: "#" or nothing.
+SLIDE_NUMBER = re.compile(r"(<[^>]*data-slide-number[^>]*>)[^<]*")
 TITLE_ROLE_CLASS = "role-title"
 CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_AT_RULE = re.compile(r"@(?:media|supports)\b[^{]*\{")
@@ -554,8 +557,13 @@ def read(path: str | pathlib.Path) -> Deck:
     )
     colors: dict[tuple[str, str], float] = {}
     rules = _theme_rules(root, data)
+    # A slide's number is its place in the talk as presented: skipped slides
+    # take none, and a hidden number is not shown.
+    shown = 0
     for number, raw in enumerate(data.get("slides", []), start=1):
-        deck.slides.append(_slide(number, raw, colors, rules))
+        shown += not raw.get("skipped")
+        hidden = raw.get("skipped") or raw.get("hideSlideNumber") or data.get("slideNumbers") is False
+        deck.slides.append(_slide(number, raw, colors, rules, None if hidden else shown))
     _harvest_theme_colors(colors, rules, deck.slides)
     deck.colors = [
         ColorUse(hex=key[0], weight=weight, kind=key[1])
@@ -577,7 +585,8 @@ def _slide(
     number: int,
     raw: dict,
     colors: dict,
-    rules: dict[str, dict[str, str]]
+    rules: dict[str, dict[str, str]],
+    shown: int | None
 ) -> Slide:
     background = _background(raw)
     if background:
@@ -607,7 +616,9 @@ def _slide(
             continue
         if kind == "text":
             # DeckWerk writes the slide's position into the marker.
-            markup = SLIDE_NUMBER.sub(r"\g<1>%d" % (number,), element.get("html") or "")
+            if SLIDE_NUMBER_MARKER in (element.get("html") or "") and shown is None:
+                continue
+            markup = SLIDE_NUMBER.sub(r"\g<1>%s" % (shown,), element.get("html") or "")
             card = _card(element)
             if card is not None:
                 slide.shapes.append(card)
@@ -670,7 +681,7 @@ def _slide(
                 if isinstance(value, str):
                     _add_color(colors, value, "fill", 0.5)
             size = element.get("pathSize") or {}
-            slide.shapes.append(Shape(
+            shape = Shape(
                 kind=element.get("shape") or "rect",
                 x=float(element.get("x") or 0.0),
                 y=float(element.get("y") or 0.0),
@@ -693,7 +704,10 @@ def _slide(
                 opacity=float(element.get("opacity") if element.get("opacity") is not None else 1.0),
                 id=element.get("id"),
                 z=float(element.get("z") or 0.0),
-            ))
+            )
+            if element.get("control") and shape.kind in ("line", "arrow"):
+                shape = _curved(shape, element["control"])
+            slide.shapes.append(shape)
         elif kind in ("web", "video"):
             slide.embeds.append(Embed(
                 kind=kind,
@@ -744,6 +758,8 @@ def _build(step: dict) -> Build:
         trigger=trigger.get("on") or "click",
         delay=float(trigger.get("delay") or 0) / 1000.0,
         by=action.get("by"),
+        animation=action.get("value"),
+        duration=float(action["duration"]) / 1000.0 if action.get("duration") is not None else None,
     )
 
 
@@ -1028,3 +1044,34 @@ def _harvest_theme_colors(
                 _add_color(colors, value, "text", 1.0)
             elif prop in ("background", "background-color"):
                 _add_color(colors, value, "fill", 1.0)
+
+
+def _curved(
+    shape: Shape,
+    control: dict
+) -> Shape:
+    # DeckWerk bends a line through a control point in slide coordinates: a
+    # quadratic curve from one end to the other. It becomes a path in a box
+    # around the three points.
+    a = math.radians(shape.rot)
+    cx, cy = shape.x + shape.w / 2.0, shape.y + shape.h / 2.0
+    dx, dy = shape.w / 2.0 * math.cos(a), shape.w / 2.0 * math.sin(a)
+    points = [(cx - dx, cy - dy), (float(control["x"]), float(control["y"])), (cx + dx, cy + dy)]
+    margin = 8.0
+    left = min(x for x, _ in points) - margin
+    top = min(y for _, y in points) - margin
+    w = max(x for x, _ in points) - left + margin
+    h = max(y for _, y in points) - top + margin
+    (sx, sy), (qx, qy), (ex, ey) = ((x - left, y - top) for x, y in points)
+    return dataclasses.replace(
+        shape,
+        kind="path",
+        x=left,
+        y=top,
+        w=w,
+        h=h,
+        rot=0.0,
+        path="M%.2f %.2f Q%.2f %.2f %.2f %.2f" % (sx, sy, qx, qy, ex, ey),
+        path_size=(w, h),
+        arrow_end=shape.arrow_end or (shape.kind == "arrow" and not shape.arrow_start),
+    )
